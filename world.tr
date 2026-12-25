@@ -1,0 +1,615 @@
+// FORMULA SHAPES. A shape is one formula: plus outside, minus inside, nought on the skin. No points, no triangles.
+// One search for all shapes: over a piece of the ray the formula tells its own bounds and its steepest descent, and the ray converges to the skin
+// by jumps that cannot step over it. The first entry found is the nearest.
+// A new shape is a new branch in `shape`. The floor and the sun are things of the world too: eye, mirror, lacquer and shadow find them by the same search.
+// Build: -windows -x64 -vulkan. 6 -- world of five, 7 -- of a hundred, 1..5 -- one shape, M -- mirror or paint, mouse turns, wheel zooms, space stops, esc closes
+const NONE = 1.0e6f32
+
+// BOUNDS. Not a number but a range: over a piece of the ray the value lies from lo to hi, and its slope along the ray from dlo to dhi
+struct Band { lo: f32, hi: f32, dlo: f32, dhi: f32 }
+struct Two { lo: f32, hi: f32 }
+// rounding outwards: the true value never falls out of the bounds
+fn wide_(lo: f32, hi: f32, dlo: f32, dhi: f32) -> Band {
+    return .{ lo: lo - 3.0e-7f32 * abs(lo), hi: hi + 3.0e-7f32 * abs(hi), dlo: dlo - 1.0e-6f32 * abs(dlo), dhi: dhi + 1.0e-6f32 * abs(dhi) }
+}
+fn times(alo: f32, ahi: f32, blo: f32, bhi: f32) -> Two {
+    p := alo * blo
+    q := alo * bhi
+    r := ahi * blo
+    s := ahi * bhi
+    return .{ lo: min(min(p, q), min(r, s)), hi: max(max(p, q), max(r, s)) }
+}
+// the operations a formula is made of. Each knows its own bounds and slope
+fn along_(o: f32, d: f32, t0: f32, t1: f32) -> Band {
+    a := o + d * t0
+    b := o + d * t1
+    return wide_(min(a, b), max(a, b), d, d)
+}
+fn add(a: Band, b: Band) -> Band { return wide_(a.lo + b.lo, a.hi + b.hi, a.dlo + b.dlo, a.dhi + b.dhi) }
+fn sub(a: Band, b: Band) -> Band { return wide_(a.lo - b.hi, a.hi - b.lo, a.dlo - b.dhi, a.dhi - b.dlo) }
+fn more(a: Band, k: f32) -> Band { return wide_(a.lo + k, a.hi + k, a.dlo, a.dhi) }
+fn scale(a: Band, k: f32) -> Band {
+    if k >= 0.0f32 { return wide_(a.lo * k, a.hi * k, a.dlo * k, a.dhi * k) }
+    return wide_(a.hi * k, a.lo * k, a.dhi * k, a.dlo * k)
+}
+fn mul(a: Band, b: Band) -> Band {
+    v := times(a.lo, a.hi, b.lo, b.hi)
+    p := times(a.dlo, a.dhi, b.lo, b.hi)
+    q := times(a.lo, a.hi, b.dlo, b.dhi)
+    return wide_(v.lo, v.hi, p.lo + q.lo, p.hi + q.hi)
+}
+// the length of (a, b): root of the sum of squares. Its slope is never more than the length of the slopes, at nought too
+fn length(a: Band, b: Band) -> Band {
+    al := max(max(a.lo, -a.hi), 0.0f32)
+    ah := max(abs(a.lo), abs(a.hi))
+    bl := max(max(b.lo, -b.hi), 0.0f32)
+    bh := max(abs(b.lo), abs(b.hi))
+    lo := sqrt(al * al + bl * bl)
+    hi := sqrt(ah * ah + bh * bh)
+    da := max(abs(a.dlo), abs(a.dhi))
+    db := max(abs(b.dlo), abs(b.dhi))
+    most := sqrt(da * da + db * db)
+    if lo < 1.0e-4f32 { return wide_(lo, hi, -most, most) }
+    p := times(a.lo, a.hi, a.dlo, a.dhi)
+    q := times(b.lo, b.hi, b.dlo, b.dhi)
+    nl := p.lo + q.lo
+    nh := p.hi + q.hi
+    dl := if nl < 0.0f32 { nl / lo } else { nl / hi }
+    dh := if nh < 0.0f32 { nh / hi } else { nh / lo }
+    return wide_(lo, hi, max(dl, -most), min(dh, most))
+}
+// the bounds of a sine: is there a crest in the piece, is there a trough
+fn swing(lo: f32, hi: f32) -> Two {
+    a := sin(lo)
+    b := sin(hi)
+    top := 1.5707963f32 + 6.2831853f32 * ceil((lo - 1.5707963f32) * 0.15915494f32 - 1.0e-5f32)
+    low := -1.5707963f32 + 6.2831853f32 * ceil((lo + 1.5707963f32) * 0.15915494f32 - 1.0e-5f32)
+    return .{ lo: if low <= hi { -1.0f32 } else { min(a, b) - 1.0e-6f32 }, hi: if top <= hi { 1.0f32 } else { max(a, b) + 1.0e-6f32 } }
+}
+fn sine(a: Band) -> Band {
+    v := swing(a.lo, a.hi)
+    c := swing(a.lo + 1.5707963f32, a.hi + 1.5707963f32)
+    d := times(c.lo, c.hi, a.dlo, a.dhi)
+    return wide_(v.lo, v.hi, d.lo, d.hi)
+}
+// the nearer (join) and the farther (cut out). Whoever surely wins gives the slope as well
+fn least(a: Band, b: Band) -> Band {
+    if a.hi < b.lo { return a }
+    if b.hi < a.lo { return b }
+    return .{ lo: min(a.lo, b.lo), hi: min(a.hi, b.hi), dlo: min(a.dlo, b.dlo), dhi: max(a.dhi, b.dhi) }
+}
+fn most_(a: Band, b: Band) -> Band {
+    if a.lo > b.hi { return a }
+    if b.lo > a.hi { return b }
+    return .{ lo: max(a.lo, b.lo), hi: max(a.hi, b.hi), dlo: min(a.dlo, b.dlo), dhi: max(a.dhi, b.dhi) }
+}
+fn size_(a: Band) -> Band { return most_(a, scale(a, -1.0f32)) }
+
+// SHAPES. Plus outside, minus inside, nought on the skin. The search knows nothing else about them
+fn shape(kind: i64, x: Band, y: Band, z: Band) -> Band {
+    if kind == 0 {
+        // torus
+        return more(length(more(length(x, z), -0.95f32), y), -0.38f32)
+    }
+    if kind == 1 {
+        // ball with waves
+        waves := mul(mul(sine(scale(x, 6.0f32)), sine(scale(y, 6.0f32))), sine(scale(z, 6.0f32)))
+        return scale(sub(more(length(length(x, y), z), -1.1f32), scale(waves, 0.14f32)), 0.55f32)
+    }
+    if kind == 2 {
+        // torus melted together with a ball
+        a := more(length(more(length(x, z), -0.95f32), y), -0.25f32)
+        b := more(length(length(x, more(y, -0.45f32)), z), -0.55f32)
+        gap := sub(a, b)
+        return scale(sub(add(a, b), length(gap, .{ lo: 0.3f32, hi: 0.3f32, dlo: 0.0f32, dhi: 0.0f32 })), 0.5f32)
+    }
+    if kind == 3 {
+        // cube with a ball cut out of it
+        cube := more(most_(most_(size_(x), size_(y)), size_(z)), -0.85f32)
+        return most_(cube, scale(more(length(length(x, y), z), -1.08f32), -1.0f32))
+    }
+    if kind == 5 { return y }                                                   // floor
+    if kind == 6 { return more(length(length(x, y), z), -2.7f32) }              // sun
+    // ball of a lattice: sin x cos y + sin y cos z + sin z cos x
+    a := scale(x, 4.5f32)
+    b := scale(y, 4.5f32)
+    c := scale(z, 4.5f32)
+    q := 1.5707963f32
+    net := add(add(mul(sine(a), sine(more(b, q))), mul(sine(b), sine(more(c, q)))), mul(sine(c), sine(more(a, q))))
+    return most_(more(length(length(x, y), z), -1.35f32), scale(more(size_(net), -0.35f32), 0.125f32))
+}
+const ROUND = 1.55f32          // every shape fits in such a ball
+
+// CONVERGENCE along the ray. At the start of a piece f is known, over the piece its steepest descent. There is no skin before f / descent: jump there.
+// The piece is empty -- the next is twice as long. The skin is approached from outside and only forwards, so the first entry found is the nearest
+struct Found { t: f32, steps: i64 }
+fn meet(kind: i64, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, fine: f32, room: f32, limit: f32) -> Found {
+    along := -(ox * dx + oy * dy + oz * dz)
+    qx := ox + along * dx
+    qy := oy + along * dy
+    qz := oz + along * dz
+    under := room * room - (qx * qx + qy * qy + qz * qz)
+    if under <= 0.0f32 { return .{ t: NONE, steps: 0 } }
+    half := sqrt(under)
+    if along + half <= 0.0f32 { return .{ t: NONE, steps: 0 } }
+    // counted from where the ray enters the ball: the numbers are small, and f32 is enough
+    from := max(along - half, 0.0f32)
+    // something nearer is found already: no need to enter
+    if from >= limit { return .{ t: NONE, steps: 0 } }
+    end := min(along + half, limit) - from
+    px := ox + from * dx
+    py := oy + from * dy
+    pz := oz + from * dz
+    t := 0.0f32
+    piece := 0.23f32 * room
+    steps := 0
+    for i in 0..400 {
+        steps = i + 1
+        now := shape(kind, along_(px, dx, t, t), along_(py, dy, t, t), along_(pz, dz, t, t))
+        f := now.lo
+        if f <= 0.0f32 { return .{ t: from + t, steps: steps } }
+        if t >= end { break }
+        to := t + piece
+        b := shape(kind, along_(px, dx, t, to), along_(py, dy, t, to), along_(pz, dz, t, to))
+        jump := if b.lo > 0.0f32 || b.dlo >= 0.0f32 { piece } else { min(-0.9999f32 * f / b.dlo, piece) }
+        t += max(jump, fine)
+        piece = if jump >= piece { piece * 2.0f32 } else { max(jump * 2.0f32, fine * 4.0f32) }
+    }
+    return .{ t: NONE, steps: steps }
+}
+
+const SX = 29.106f32           // where the sun hangs: a ball 60 away
+const SY = 43.656f32
+const SZ = -29.106f32
+const SUN_WIDE = 2.7f32
+const FLOOR = 5
+const SUN = 6
+struct View { ex: f32, ey: f32, ez: f32, rx: f32, rz: f32, ux: f32, uy: f32, uz: f32, fx: f32, fy: f32, fz: f32, zoom: f32 }
+// A THING OF THE WORLD: which formula, where it stands, how it is turned (three axes), the ball it fits in, its colour. The floor and the sun are such things too
+struct Thing { kind: i64, x: f32, y: f32, z: f32, room: f32, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, cx: f32, cy: f32, cz: f32, red: f32, green: f32, blue: f32 }
+// A GROUP: `count` things from number `first` on, all inside one ball. A ray past the ball need not ask any of them
+struct Group { x: f32, y: f32, z: f32, room: f32, first: i64, count: i64, far: bool }
+// where the ray enters a ball; past it -- NONE. (x, y, z) is the start of the ray from the middle of the ball; `wider` -- how much the ball grows with the way
+fn enters(x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32, room: f32, wider: f32) -> f32 {
+    along := -(x * dx + y * dy + z * dz)
+    qx := x + along * dx
+    qy := y + along * dy
+    qz := z + along * dz
+    wide := room + wider * max(along, 0.0f32)
+    under := wide * wide - (qx * qx + qy * qy + qz * qz)
+    if under <= 0.0f32 { return NONE }
+    half := sqrt(under)
+    return if along + half <= 0.0f32 { NONE } else { max(along - half, 0.0f32) }
+}
+struct Arrow { x: f32, y: f32, z: f32 }
+fn inward(s: Thing, x: f32, y: f32, z: f32) -> Arrow { return .{ x: x * s.ax + y * s.ay + z * s.az, y: x * s.bx + y * s.by + z * s.bz, z: x * s.cx + y * s.cy + z * s.cz } }
+// where the skin faces: the same formula, asked for its slope along three axes. There is no separate formula for it
+fn facing(s: Thing, x: f32, y: f32, z: f32) -> Arrow {
+    p := inward(s, x - s.x, y - s.y, z - s.z)
+    u := 0.0f32
+    v := 0.0f32
+    w := 0.0f32
+    i := 0
+    while i < 3 {
+        a := shape(s.kind, along_(p.x, if i == 0 { 1.0f32 } else { 0.0f32 }, 0.0f32, 0.0f32), along_(p.y, if i == 1 { 1.0f32 } else { 0.0f32 }, 0.0f32, 0.0f32), along_(p.z, if i == 2 { 1.0f32 } else { 0.0f32 }, 0.0f32, 0.0f32))
+        u = v
+        v = w
+        w = a.dlo + a.dhi
+        i += 1
+    }
+    k := 1.0f32 / sqrt(u * u + v * v + w * w + 1.0e-12f32)
+    return .{ x: (u * s.ax + v * s.bx + w * s.cx) * k, y: (u * s.ay + v * s.by + w * s.cy) * k, z: (u * s.az + v * s.bz + w * s.cz) * k }
+}
+// a colour as a byte. `grain` is 0 to 1 and differs between neighbours: pixels share out between two steps, and no step is seen
+fn byte_(v: f32, grain: f32) -> f32 { return floor(min(255.0f32 * sqrt(min(max(v, 0.0f32), 1.0f32)) + grain, 255.0f32)) }
+// the grain of a pixel: spread evenly, without spots
+fn grain_(x: i64, y: i64, k: i64) -> f32 {
+    a := 0.06711056f32 * ((x + 47 * k) as f32) + 0.00583715f32 * ((y + 17 * k) as f32)
+    b := 52.9829189f32 * (a - floor(a))
+    return b - floor(b)
+}
+// the sky: lighter at the horizon, warmer round the sun. `near` -- how close the ray points to the sun
+fn sky(y: f32, near: f32, part: i64) -> f32 {
+    k := max(y, 0.0f32)
+    n := max(near, 0.0f32)
+    n2 := n * n
+    n8 := n2 * n2 * n2 * n2
+    halo := 0.16f32 * n8 * n8 * n8 + 0.10f32 * n2 * n2
+    low := 1.0f32 - k
+    edge := low * low * low * low
+    if part == 0 { return 0.10f32 + 0.10f32 * low + 0.20f32 * edge + halo }
+    if part == 1 { return 0.17f32 + 0.13f32 * low + 0.14f32 * edge + 0.82f32 * halo }
+    return 0.36f32 + 0.14f32 * low + 0.03f32 * edge + 0.55f32 * halo
+}
+// the floor under a ray wx by wz wide: the mean colour of exactly the part it covers. A formula, no samples: the edges of the tiles are smooth by themselves
+fn stripe(x: f32, w: f32) -> f32 {
+    a := 0.5f32 * (x - 0.5f32 * w)
+    b := 0.5f32 * (x + 0.5f32 * w)
+    return (abs(a - floor(a) - 0.5f32) - abs(b - floor(b) - 0.5f32)) * 2.0f32 / w
+}
+fn tile(x: f32, z: f32, wx: f32, wz: f32) -> f32 {
+    return 0.35f32 + 0.25f32 * stripe(x, max(wx, 0.0005f32)) * stripe(z, max(wz, 0.0005f32))
+}
+fn show(pix: list<u8>, w: i64, h: i64, v0: View, gs_: list<Group>, ts: list<Thing>, shiny: bool) -> list<u8> {
+    v := [v0]
+    vary {
+        for y in 0..h {
+            for x in 0..w {
+                rs := 0.0f32
+                gs := 0.0f32
+                bs := 0.0f32
+                asked := 1
+                was := 0              // what the first ray of this pixel has found
+                for q in 0..4 {
+                    u := ((x as f32) + 0.25f32 + 0.5f32 * ((q & 1) as f32) - 0.5f32 * (w as f32)) / v[0].zoom
+                    up := (0.5f32 * (h as f32) - (y as f32) - 0.25f32 - 0.5f32 * (((q & 1) ^ (q >> 1)) as f32)) / v[0].zoom
+                    dx := v[0].fx + u * v[0].rx + up * v[0].ux
+                    dy := v[0].fy + up * v[0].uy
+                    dz := v[0].fz + u * v[0].rz + up * v[0].uz
+                    k := 1.0f32 / sqrt(dx * dx + dy * dy + dz * dz)
+                    dx = dx * k
+                    dy = dy * k
+                    dz = dz * k
+                    ox := v[0].ex
+                    oy := v[0].ey
+                    oz := v[0].ez
+                    kr := 1.0f32          // how much light is left after the reflections
+                    kg := 1.0f32
+                    kb := 1.0f32
+                    r := 0.0f32
+                    g := 0.0f32
+                    b := 0.0f32
+                    // a ray is a cone, not a thread: how wide it is and how fast it spreads. A curved mirror spreads it more
+                    size := 0.0f32
+                    spread := 0.8f32 / v[0].zoom
+                    path := 1             // which things the ray has found on its way
+                    coats := 0
+                    // LIGHT is a ray like a reflection: it flies from the paint to the sun by the same search. Found the sun -- lit,
+                    // found anything else -- shadow. While it flies, the reflection waits here for its turn
+                    to_sun := false
+                    sr := 0.0f32
+                    sg := 0.0f32
+                    sb := 0.0f32
+                    wx := 0.0f32
+                    wy := 0.0f32
+                    wz := 0.0f32
+                    for hop in 0..16 {
+                        // ONE SEARCH FOR THE WHOLE WORLD: ask every thing where the ray meets it, take the nearest
+                        t := NONE
+                        who := -1
+                        p := 0
+                        while p < gs_.len {
+                            if enters(ox - gs_[p].x, oy - gs_[p].y, oz - gs_[p].z, dx, dy, dz, gs_[p].room, 0.0f32) < t {
+                                i := gs_[p].first
+                                while i < gs_[p].first + gs_[p].count {
+                                    if enters(ox - ts[i].x, oy - ts[i].y, oz - ts[i].z, dx, dy, dz, ts[i].room, 0.0f32) < t {
+                                        o := inward(ts[i], ox - ts[i].x, oy - ts[i].y, oz - ts[i].z)
+                                        d := inward(ts[i], dx, dy, dz)
+                                        got := meet(ts[i].kind, o.x, o.y, o.z, d.x, d.y, d.z, ts[i].room * 5.0e-6f32, ts[i].room, t)
+                                        if got.t < t {
+                                            t = got.t
+                                            who = i
+                                        }
+                                    }
+                                    i += 1
+                                }
+                            }
+                            p += 1
+                        }
+                        if to_sun {
+                            if spread < 0.3f32 { path = (path * 31 + (if who == 1 { 7 } else { 11 })) & 0xFF_FFFF }
+                            if who == 1 {
+                                r += sr
+                                g += sg
+                                b += sb
+                            }
+                            to_sun = false
+                            if coats > 1 || kr < 0.004f32 { break }
+                            dx = wx
+                            dy = wy
+                            dz = wz
+                            continue
+                        }
+                        if spread < 0.3f32 { path = (path * 31 + who + 2) & 0xFF_FFFF }
+                        if who < 0 {
+                            near := (dx * SX + dy * SY + dz * SZ) * 0.0166667f32
+                            r += kr * sky(dy, near, 0)
+                            g += kg * sky(dy, near, 1)
+                            b += kb * sky(dy, near, 2)
+                            break
+                        }
+                        kind := ts[who].kind
+                        if kind == SUN {
+                            r += kr * 20.0f32
+                            g += kg * 18.5f32
+                            b += kb * 16.0f32
+                            break
+                        }
+                        size += spread * t
+                        ox += t * dx
+                        oy += t * dy
+                        oz += t * dz
+                        n := facing(ts[who], ox, oy, oz)
+                        down := dx * n.x + dy * n.y + dz * n.z
+                        // one face of a cube from the next: at a right angle at least one sign of the slope differs
+                        if hop == 0 { path = path * 8 + (if n.x > 0.0f32 { 1 } else { 0 }) + (if n.y > 0.0f32 { 2 } else { 0 }) + (if n.z > 0.0f32 { 4 } else { 0 }) }
+                        if shiny && kind < FLOOR {
+                            // how much the cone will spread: where the same skin faces at its edge, along the slant of the ray and across
+                            face := max(-down, 0.12f32)
+                            step_ := max(size, 0.001f32)
+                            ax := dx - down * n.x
+                            ay := dy - down * n.y
+                            az := dz - down * n.z
+                            ka := 1.0f32 / sqrt(ax * ax + ay * ay + az * az + 1.0e-10f32)
+                            if ax * ax + ay * ay + az * az < 1.0e-8f32 {
+                                ax = n.y
+                                ay = n.z
+                                az = n.x
+                                ka = 1.0f32
+                            }
+                            wide := 0.0f32
+                            side := 0
+                            while side < 2 {
+                                // along, the spot is stretched by the slant; across, it is not
+                                ex := if side == 0 { ax * ka / face } else { (n.y * az - n.z * ay) * ka }
+                                ey := if side == 0 { ay * ka / face } else { (n.z * ax - n.x * az) * ka }
+                                ez := if side == 0 { az * ka / face } else { (n.x * ay - n.y * ax) * ka }
+                                m := facing(ts[who], ox + step_ * ex, oy + step_ * ey, oz + step_ * ez)
+                                mx := m.x - n.x
+                                my := m.y - n.y
+                                mz := m.z - n.z
+                                bend := sqrt(mx * mx + my * my + mz * mz) * size / step_
+                                wide = max(wide, 0.0f32) + (if side == 0 { bend } else { bend * face })
+                                side += 1
+                            }
+                            spread += wide
+                        }
+                        slant := -dy
+                        high := dy
+                        // step off the skin a little, so as not to find it again
+                        ox += 0.0005f32 * n.x
+                        oy += 0.0005f32 * n.y
+                        oz += 0.0005f32 * n.z
+                        dx -= 2.0f32 * down * n.x
+                        dy -= 2.0f32 * down * n.y
+                        dz -= 2.0f32 * down * n.z
+                        // everything shines more at a grazing angle
+                        f1 := min(max(1.0f32 + down, 0.0f32), 1.0f32)
+                        f5 := f1 * f1 * f1 * f1 * f1
+                        if shiny && kind < FLOOR {
+                            kr = kr * (0.96f32 + 0.04f32 * f5)
+                            kg = kg * (0.80f32 + 0.20f32 * f5)
+                            kb = kb * (0.52f32 + 0.48f32 * f5)
+                            // too much has fallen into the ray to make anything out: from here the mean colour, sky above, floor below.
+                            // Not the first bounce -- the ray is shut in among mirrors and will bounce again: each takes more blue than red
+                            much := if hop == 15 { 1.0f32 } else { min(max((spread - 0.5f32) * 0.8f32, 0.0f32), 1.0f32) }
+                            up_ := 0.5f32 + 0.5f32 * dy
+                            r += kr * much * (0.36f32 - 0.12f32 * up_) * (if hop > 0 { 0.92f32 } else { 1.0f32 })
+                            g += kg * much * (0.36f32 - 0.05f32 * up_) * (if hop > 0 { 0.64f32 } else { 1.0f32 })
+                            b += kb * much * (0.37f32 + 0.06f32 * up_) * (if hop > 0 { 0.27f32 } else { 1.0f32 })
+                            kr = kr * (1.0f32 - much)
+                            kg = kg * (1.0f32 - much)
+                            kb = kb * (1.0f32 - much)
+                            if much > 0.98f32 { break }
+                            continue
+                        }
+                        // haze takes the far floor
+                        fog := if kind == FLOOR { min(t * t * 0.0009f32, 1.0f32) } else { 0.0f32 }
+                        if fog > 0.0f32 {
+                            r += kr * fog * sky(high, 0.0f32, 0)
+                            g += kg * fog * sky(high, 0.0f32, 1)
+                            b += kb * fog * sky(high, 0.0f32, 2)
+                        }
+                        coat := 0.03f32 + 0.97f32 * f5
+                        left := (1.0f32 - fog) * (1.0f32 - coat)
+                        // the spot of the ray on the floor: its own width across, stretched along
+                        flat := max(dx * dx + dz * dz, 1.0e-6f32)
+                        long := size / max(slant, 0.01f32)
+                        cell := if kind == FLOOR { tile(ox, oz, sqrt((long * long * dx * dx + size * size * dz * dz) / flat), sqrt((long * long * dz * dz + size * size * dx * dx) / flat)) } else { 1.0f32 }
+                        // where the sun is from here; how much of the sky the neighbours hide
+                        lx := SX - ox
+                        ly := SY - oy
+                        lz := SZ - oz
+                        kl := 1.0f32 / sqrt(lx * lx + ly * ly + lz * lz)
+                        lx = lx * kl
+                        ly = ly * kl
+                        lz = lz * kl
+                        sun := max(n.x * lx + n.y * ly + n.z * lz, 0.0f32)
+                        air := 1.0f32
+                        p = 0
+                        while p < gs_.len && left > 0.01f32 {
+                            hx := gs_[p].x - ox
+                            hy := gs_[p].y - oy
+                            hz := gs_[p].z - oz
+                            close := hx * hx + hy * hy + hz * hz < (gs_[p].room + 5.0f32) * (gs_[p].room + 5.0f32)
+                            i := gs_[p].first
+                            while !gs_[p].far && close && i < gs_[p].first + gs_[p].count {
+                                ex := ts[i].x - ox
+                                ey := ts[i].y - oy
+                                ez := ts[i].z - oz
+                                if i != who {
+                                    e := ex * ex + ey * ey + ez * ez
+                                    // (by five units a neighbour darkens nothing at all, so the edge of a group is not seen)
+                                    air = air * (1.0f32 - 0.7f32 * max(min(1.3f32 / e, 1.0f32) - 0.052f32, 0.0f32) * max(ex * n.x + ey * n.y + ez * n.z, 0.0f32) / sqrt(e))
+                                }
+                                i += 1
+                            }
+                            p += 1
+                        }
+                        top := 0.5f32 + 0.5f32 * n.y
+                        r += kr * left * cell * ts[who].red * (0.10f32 + 0.15f32 * top) * air
+                        g += kg * left * cell * ts[who].green * (0.10f32 + 0.19f32 * top) * air
+                        b += kb * left * cell * ts[who].blue * (0.10f32 + 0.27f32 * top) * air
+                        sr = kr * left * cell * ts[who].red * 1.12f32 * sun
+                        sg = kg * left * cell * ts[who].green * 1.06f32 * sun
+                        sb = kb * left * cell * ts[who].blue * 0.96f32 * sun
+                        // lacquer: above the paint the same ray flies on, and a highlight is the sun it has found
+                        kr = kr * coat * (1.0f32 - fog)
+                        kg = kg * coat * (1.0f32 - fog)
+                        kb = kb * coat * (1.0f32 - fog)
+                        coats += 1
+                        if sr + sg + sb > 0.002f32 {
+                            wx = dx
+                            wy = dy
+                            wz = dz
+                            dx = lx
+                            dy = ly
+                            dz = lz
+                            to_sun = true
+                            continue
+                        }
+                        if coats > 1 || kr < 0.004f32 { break }
+                    }
+                    r = min(r, 1.0f32)
+                    g = min(g, 1.0f32)
+                    b = min(b, 1.0f32)
+                    // (not `+=`: the compiler gathers such a sum in packs, which the card cannot do yet)
+                    rs = if q >= 0 { rs + r } else { rs }
+                    gs = if q >= 0 { gs + g } else { gs }
+                    bs = if q >= 0 { bs + b } else { bs }
+                    asked = q + 1
+                    // the first two rays found the same things -- nothing to smooth, the other two are not sent
+                    if q == 0 { was = path }
+                    if q == 1 && path == was { break }
+                }
+                part := 1.0f32 / (asked as f32)
+                pix[(y * w + x) * 4] = byte_(rs * part, grain_(x, y, 1)) as u8
+                pix[(y * w + x) * 4 + 1] = byte_(gs * part, grain_(x, y, 2)) as u8
+                pix[(y * w + x) * 4 + 2] = byte_(bs * part, grain_(x, y, 3)) as u8
+                pix[(y * w + x) * 4 + 3] = 255u8
+            }
+        }
+    }
+    return pix
+}
+fn figure(kind: i64, x: f32, z: f32, t: f32, red: f32, green: f32, blue: f32) -> Thing {
+    s := sin(0.5f32 * t)
+    c := cos(0.5f32 * t)
+    lean := 0.55f32 + 0.35f32 * sin(0.37f32 * t)
+    u := sin(lean)
+    v := cos(lean)
+    return .{ kind: kind, x: x, y: 1.75f32, z: z, room: ROUND, ax: c, ay: s * u, az: -s * v, bx: 0.0f32, by: v, bz: u, cx: s, cy: -c * u, cz: c * v, red: red, green: green, blue: blue }
+}
+fn plain_(kind: i64, x: f32, y: f32, z: f32, room: f32) -> Thing {
+    return .{ kind: kind, x: x, y: y, z: z, room: room, ax: 1.0f32, ay: 0.0f32, az: 0.0f32, bx: 0.0f32, by: 1.0f32, bz: 0.0f32, cx: 0.0f32, cy: 0.0f32, cz: 1.0f32, red: 1.0f32, green: 1.0f32, blue: 1.0f32 }
+}
+struct World { groups: list<Group>, things: list<Thing> }
+fn painted(k: i64, n: i64, x: f32, z: f32, t: f32) -> Thing {
+    red := if n == 0 { 0.92f32 } else if n == 1 { 0.20f32 } else if n == 2 { 0.85f32 } else if n == 3 { 0.25f32 } else { 0.80f32 }
+    green := if n == 0 { 0.38f32 } else if n == 1 { 0.45f32 } else if n == 2 { 0.16f32 } else if n == 3 { 0.62f32 } else { 0.70f32 }
+    blue := if n == 0 { 0.12f32 } else if n == 1 { 0.85f32 } else if n == 2 { 0.20f32 } else if n == 3 { 0.30f32 } else { 0.62f32 }
+    return figure(k, x, z, t, red, green, blue)
+}
+// the world: floor, sun and shapes. `only` -- which one; 5 -- all five; 6 -- a hundred, four to a group
+fn world(only: i64, t: f32) -> World {
+    gs: list<Group> = []
+    ts: list<Thing> = []
+    ts.add(plain_(FLOOR, 0.0f32, 0.0f32, 0.0f32, 45.0f32))
+    ts.add(plain_(SUN, SX, SY, SZ, SUN_WIDE + 0.1f32))
+    gs.add(.{ x: 0.0f32, y: 0.0f32, z: 0.0f32, room: 100.0f32, first: 0, count: 2, far: true })
+    if only == 6 {
+        for a in 0..5 {
+            for b in 0..5 {
+                x := 8.0f32 * ((a - 2) as f32)
+                z := 8.0f32 * ((b - 2) as f32)
+                gs.add(.{ x: x, y: 1.75f32, z: z, room: ROUND + 2.8285f32, first: ts.len, count: 4, far: false })
+                for c in 0..4 {
+                    n := a * 7 + b * 3 + c * 2
+                    ts.add(painted(n % 5, (n / 2 + c) % 5, x - 2.0f32 + 4.0f32 * ((c & 1) as f32), z - 2.0f32 + 4.0f32 * ((c >> 1) as f32), t + 0.7f32 * (n as f32)))
+                }
+            }
+        }
+        return .{ groups: gs, things: ts }
+    }
+    for k in 0..5 {
+        if only < 5 && only != k { continue }
+        a := 1.2566371f32 * (k as f32) + 0.4f32
+        far := if only < 5 { 0.0f32 } else { 3.3f32 }
+        x := far * sin(a)
+        z := far * cos(a)
+        gs.add(.{ x: x, y: 1.75f32, z: z, room: ROUND, first: ts.len, count: 1, far: false })
+        ts.add(painted(k, k, x, z, t + 1.7f32 * (k as f32)))
+    }
+    return .{ groups: gs, things: ts }
+}
+fn view(turn: f32, tilt: f32, away: f32, lens: f32, h: i64) -> View {
+    st := sin(turn)
+    ct := cos(turn)
+    sl := sin(tilt)
+    cl := cos(tilt)
+    return .{ ex: away * cl * st, ey: max(1.6f32 + away * sl, 0.05f32), ez: -away * cl * ct, rx: ct, rz: st, ux: -sl * st, uy: cl, uz: sl * ct, fx: -cl * st, fy: -sl, fz: cl * ct, zoom: 0.93f32 * (h as f32) * lens }
+}
+fn main() {
+    w := 1280
+    h := 720
+    win := media::window("Tres: formula shapes", w, h)?
+    pic := media::image(w, h)
+    only := 5
+    shiny := false
+    turn := 0.35f32
+    tilt := 0.25f32
+    away := 8.5f32
+    lens := 1.0f32          // magnifier: no nearer to the thing, but it can be made out
+    held := false
+    goes := true
+    t := 0.0
+    last := time::clock()
+    since := last
+    frames := 0
+    while true {
+        while happened := win.read(0) {
+            match happened.kind {
+                .close { return }
+                .press { held = true }
+                .release { held = false }
+                .move {
+                    if held {
+                        turn -= (happened.dx as f32) * 0.006f32 / lens
+                        tilt = min(max(tilt + (happened.dy as f32) * 0.006f32 / lens, -0.3f32), 1.45f32)
+                    }
+                }
+                .wheel {
+                    if happened.wheel > 0 {
+                        if away > 1.9f32 { away = max(away * 0.9f32, 1.9f32) } else { lens = min(lens * 1.15f32, 60.0f32) }
+                    } else if lens > 1.0f32 { lens = max(lens / 1.15f32, 1.0f32) } else { away = min(away / 0.9f32, 18.0f32) }
+                }
+                .key {
+                    if happened.key == "esc" { return }
+                    if happened.key == " " { goes = !goes }
+                    if happened.key == "m" || happened.key == "ь" { shiny = !shiny }
+                    if happened.key == "6" { only = 5 }
+                    if happened.key == "7" { only = 6 }
+                    if happened.key == "1" { only = 0 }
+                    if happened.key == "2" { only = 1 }
+                    if happened.key == "3" { only = 2 }
+                    if happened.key == "4" { only = 3 }
+                    if happened.key == "5" { only = 4 }
+                }
+                else { }
+            }
+        }
+        // the picture is always as large as the window; a minimised one draws nothing
+        if win.width < 16 || win.height < 16 {
+            time::sleep(0.02)
+            continue
+        }
+        if win.width != w || win.height != h {
+            w = win.width
+            h = win.height
+            pic = media::image(w, h)
+        }
+        now := time::clock()
+        if goes { t += min(now - last, 0.1) }
+        last = now
+        now_ := world(only, t as f32)
+        pic.pixels = show(pic.pixels, w, h, view(turn, tilt, away, lens, h), now_.groups, now_.things, shiny)
+        win.write(pic)
+        frames += 1
+        if now - since > 0.5 {
+            skin := if shiny { "mirror" } else { "paint" }
+            win.title = "Tres: world {only + 1}, {skin}, frames a second {((frames as f64) / (now - since)) as i64}"
+            since = now
+            frames = 0
+        }
+    }
+}
